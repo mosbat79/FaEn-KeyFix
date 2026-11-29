@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-FaEn KeyFix 2.0
+FaEn KeyFix 2.1
 Persian <-> English keyboard layout converter for Windows 10 / 11.
 
 Features
@@ -20,6 +20,8 @@ Usage
 from __future__ import annotations
 
 import ctypes
+import base64
+import subprocess
 import json
 import os
 import queue
@@ -60,7 +62,7 @@ except ImportError:  # pragma: no cover - Windows only
 
 
 
-VERSION = "2.0"
+VERSION = "2.1"
 APP_NAME = "FaEn KeyFix"
 
 def get_resource_path(relative_path):
@@ -565,25 +567,72 @@ def write_clipboard(text, retries=5):
     return False
 
 
-def copy_selected_text(timeout=1.5):
-    """Press Ctrl+C and return the new clipboard text, or None on failure."""
+def native_helper_path():
+    """Return the compiled .NET Framework helper beside this script or app."""
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "FaEnKeyFix.Native.exe")
 
-    marker = f"__FAEN_KEYFIX_{uuid.uuid4().hex}__"
 
-    if not write_clipboard(marker):
+def run_native_helper(*args, timeout=5.0):
+    """Run the native Windows keyboard/clipboard bridge."""
+    helper = native_helper_path()
+    if not os.path.isfile(helper):
+        log("NATIVE-HELPER-MISSING", helper)
         return None
 
-    pyautogui.hotkey("ctrl", "c")
+    try:
+        result = subprocess.run(
+            [helper, *args],
+            capture_output=True,
+            text=True,
+            encoding="ascii",
+            errors="replace",
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    except Exception as exc:
+        log("NATIVE-HELPER-ERROR", str(exc))
+        return None
 
-    deadline = time.monotonic() + timeout
+    output = (result.stdout or "").strip()
+    if output.startswith("OK:"):
+        try:
+            return base64.b64decode(output[3:]).decode("utf-8")
+        except Exception as exc:
+            log("NATIVE-HELPER-DECODE-ERROR", str(exc))
+            return None
 
-    while time.monotonic() < deadline:
-        current = read_clipboard(retries=1)
-        if current is not None and current != marker:
-            return current
-        time.sleep(0.03)
-
+    if output.startswith("ERR:"):
+        try:
+            detail = base64.b64decode(output[4:]).decode("utf-8", errors="replace")
+        except Exception:
+            detail = output
+        log("NATIVE-HELPER-FAILED", f"exit={result.returncode}; {detail}")
+    else:
+        stderr = (result.stderr or "").strip()
+        log(
+            "NATIVE-HELPER-FAILED",
+            f"exit={result.returncode}; output={output!r}; stderr={stderr!r}",
+        )
     return None
+
+
+def copy_selected_text(timeout=1.8):
+    """Select to line start and copy through the proven .NET/keybd_event bridge."""
+    # A short pause lets the target application finish processing Shift+Home.
+    return run_native_helper(
+        "capture", str(int(timeout * 1000)), "150", timeout=timeout + 3.0
+    )
+
+
+def paste_converted_text(text):
+    """Set Unicode clipboard text and paste it through the .NET bridge."""
+    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return run_native_helper("paste", encoded, timeout=5.0) == "PASTE_SENT"
 
 
 # ---------------------------------------------------------------------------
@@ -771,9 +820,6 @@ def convert_current_line():
         old_clipboard = read_clipboard()
         clipboard_saved = old_clipboard is not None
 
-        select_to_line_start()
-        time.sleep(0.12)
-
         selected = copy_selected_text()
 
         if selected is None:
@@ -800,13 +846,10 @@ def convert_current_line():
             collapse_selection()
             return
 
-        if not write_clipboard(converted):
-            log("CLIPBOARD-FAILED", "cannot write to the clipboard")
+        if not paste_converted_text(converted):
+            log("PASTE-FAILED", "the .NET helper could not paste converted text")
             collapse_selection()
             return
-
-        time.sleep(0.08)
-        pyautogui.hotkey("ctrl", "v")
         time.sleep(0.25)
 
         if SETTINGS.switch_layout:
